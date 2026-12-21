@@ -1,0 +1,138 @@
+---
+name: Cloudflare Drift Check
+
+on:
+  workflow_call:
+    inputs:
+      config_path:
+        description: "Repository-relative path to declarative cloudflare.json"
+        required: false
+        type: string
+        default: ".config/cloudflare/cloudflare.json"
+    secrets:
+      CF_RO_TOKEN:
+        description: "Read-only Cloudflare API token"
+        required: true
+      CF_ZONE_ID:
+        description: "Cloudflare Zone ID"
+        required: true
+      CF_ACCOUNT_ID:
+        description: "Cloudflare Account ID"
+        required: true
+
+permissions: {}
+
+jobs:
+  drift:
+    name: Cloudflare Configuration Drift
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: write
+    steps:
+      - name: Checkout caller repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+          path: repo
+          persist-credentials: false
+
+      - name: Checkout shared Cloudflare edge toolkit
+        uses: actions/checkout@v7
+        with:
+          repository: lopes/.github
+          path: toolkit
+          persist-credentials: false
+
+      - name: Check Cloudflare drift
+        id: drift
+        env:
+          CF_RO_TOKEN: ${{ secrets.CF_RO_TOKEN }}
+          CF_ZONE_ID: ${{ secrets.CF_ZONE_ID }}
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          CONFIG_PATH: ${{ inputs.config_path || '.config/cloudflare/cloudflare.json' }}
+        run: |
+          set +e
+          python3 toolkit/scripts/cloudflare-edge.py \
+            --root repo \
+            --config "${CONFIG_PATH}" \
+            audit --drift-only > drift.txt 2>&1
+          rc=$?
+          echo "exitcode=${rc}" >> "${GITHUB_OUTPUT}"
+          cat drift.txt
+
+      - name: Comment drift result on pull request
+        if: github.event_name == 'pull_request' && steps.drift.outputs.exitcode != '1'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CONFIG_PATH: ${{ inputs.config_path || '.config/cloudflare/cloudflare.json' }}
+          DRIFT_EXIT: ${{ steps.drift.outputs.exitcode }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.number }}
+        run: |
+          set -euo pipefail
+          marker="<!-- cloudflare-drift-comment -->"
+          {
+            echo "${marker}"
+            if [ "${DRIFT_EXIT}" = "0" ]; then
+              echo "### Cloudflare drift check: no changes"
+              echo "The declared configuration in \`${CONFIG_PATH}\` matches the live zone."
+            else
+              echo "### Cloudflare drift check: differences detected"
+              echo "Applying is manual and local — merging this PR will not change the zone."
+            fi
+            echo
+            echo '```text'
+            cat drift.txt
+            echo '```'
+          } > comment.md
+
+          comment_id="$(gh api "repos/${REPO}/issues/${PR_NUMBER}/comments" \
+            --jq ".[] | select(.body | startswith(\"${marker}\")) | .id" | head -n 1)"
+
+          if [ -n "${comment_id}" ]; then
+            gh api --method PATCH "repos/${REPO}/issues/comments/${comment_id}" \
+              -F body=@comment.md >/dev/null
+          else
+            gh pr comment "${PR_NUMBER}" --repo "${REPO}" --body-file comment.md
+          fi
+
+      - name: Open or update a drift issue
+        if: github.event_name != 'pull_request' && steps.drift.outputs.exitcode == '2'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CONFIG_PATH: ${{ inputs.config_path || '.config/cloudflare/cloudflare.json' }}
+          REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          title="Cloudflare drift detected"
+          {
+            echo "The Cloudflare drift check found the live zone differs from \`${CONFIG_PATH}\`."
+            echo
+            echo "Someone changed the zone in the dashboard, or a Cloudflare default moved."
+            echo "Review, then either reconcile locally to restore the declared state or update"
+            echo "\`${CONFIG_PATH}\` if the change was intended."
+            echo
+            echo '```text'
+            cat drift.txt
+            echo '```'
+            echo
+            echo "_Run: ${RUN_URL}_"
+          } > issue.md
+
+          existing="$(gh issue list --repo "${REPO}" --state open --search "${title} in:title" --json number --jq '.[0].number')"
+          if [ -n "${existing}" ]; then
+            gh issue comment "${existing}" --repo "${REPO}" --body-file issue.md
+          else
+            gh issue create --repo "${REPO}" --title "${title}" --body-file issue.md
+          fi
+
+      - name: Fail if the check errored
+        if: steps.drift.outputs.exitcode == '1'
+        run: |
+          echo "Cloudflare drift check failed:" >&2
+          cat drift.txt >&2
+          exit 1
