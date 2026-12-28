@@ -219,7 +219,7 @@ jobs:
                 ;;
               *)
                 first_line="$(head -n 1 -- "${f}" 2>/dev/null || true)"
-                if printf '%s\n' "${first_line}" | grep -Eq '^#!.*(/sh|/bash|[[:space:]](sh|bash))([[:space:]]|$)'; then
+                if grep -Eq '^#!.*(/sh|/bash|[[:space:]](sh|bash))([[:space:]]|$)' <<< "${first_line}"; then
                   SHELL_FILES+=("${f}")
                 fi
                 ;;
