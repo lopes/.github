@@ -2,6 +2,7 @@ rules:
   unpinned-uses:
     config:
       policies:
-        "*": ref-pin
+        "lopes/.github/*": ref-pin
+        "*": hash-pin
   artipacked:
     disable: true

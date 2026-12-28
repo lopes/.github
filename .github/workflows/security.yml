@@ -3,30 +3,10 @@ name: Security Guardrails
 
 on:
   workflow_call:
-    inputs:
-      gitleaks_version:
-        description: "Pinned gitleaks release version"
-        required: false
-        type: string
-        default: "8.30.1"
-      opengrep_version:
-        description: "Pinned opengrep release version"
-        required: false
-        type: string
-        default: "1.33.1"
-      zizmor_version:
-        description: "Pinned zizmor release version"
-        required: false
-        type: string
-        default: "1.32.0"
-      trivy_severity:
-        description: "Trivy severity threshold for failing builds"
-        required: false
-        type: string
-        default: "CRITICAL,HIGH"
   push:
     branches: [main]
   pull_request:
+    types: [opened, synchronize, reopened, labeled, unlabeled]
   schedule:
     - cron: "17 4 * * 1"  # Weekly Monday 04:17 UTC
 
@@ -44,43 +24,91 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: Checkout repository (full git history)
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           path: repo
           persist-credentials: false
 
       - name: Checkout shared security baseline
-        uses: actions/checkout@v7
+        if: ${{ github.repository != 'lopes/.github' }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: lopes/.github
           path: baseline
           persist-credentials: false
 
-      - name: Install pinned gitleaks
+      - name: Install SHA256-verified gitleaks
         env:
-          GITLEAKS_VERSION: ${{ inputs.gitleaks_version || '8.30.1' }}
+          GITLEAKS_VERSION: "8.30.1"
+          GITLEAKS_SHA256: "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
         run: |
           set -euo pipefail
-          [[ "${GITLEAKS_VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || {
-            echo "::error::Invalid gitleaks_version '${GITLEAKS_VERSION}' (expected X.Y.Z)" >&2
-            exit 1
-          }
           curl -fsSL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" -o /tmp/gitleaks.tar.gz
+          printf '%s  /tmp/gitleaks.tar.gz\n' "${GITLEAKS_SHA256}" | sha256sum -c -
           tar -xzf /tmp/gitleaks.tar.gz -C /usr/local/bin gitleaks
+          rm -f /tmp/gitleaks.tar.gz
           chmod +x /usr/local/bin/gitleaks
           gitleaks version
 
-      - name: Scan full git history and working tree (including tests/)
+      - name: Scan full git history with canonical baseline (and additive repo rules)
         run: |
           set -euo pipefail
-          if [ -f repo/.gitleaks.toml ]; then
-            CONFIG_PATH="repo/.gitleaks.toml"
-          else
-            CONFIG_PATH="baseline/.gitleaks.toml"
+          BASELINE_DIR="baseline"
+          if [ "${GITHUB_REPOSITORY}" = "lopes/.github" ]; then
+            BASELINE_DIR="repo"
           fi
-          echo "Using gitleaks config: ${CONFIG_PATH}"
-          gitleaks git repo --config "${CONFIG_PATH}" --redact --verbose --exit-code 1
+          echo "Running canonical gitleaks config: ${BASELINE_DIR}/.gitleaks.toml"
+          gitleaks git repo --config "${BASELINE_DIR}/.gitleaks.toml" --redact --verbose --exit-code 1
+          if [ "${GITHUB_REPOSITORY}" != "lopes/.github" ] && [ -f repo/.gitleaks.toml ]; then
+            echo "Running additive repository gitleaks config: repo/.gitleaks.toml"
+            gitleaks git repo --config repo/.gitleaks.toml --redact --verbose --exit-code 1
+          fi
+
+      - name: Check for invisible Unicode and bidi obfuscation
+        run: |
+          set -euo pipefail
+          BASELINE_DIR="baseline"
+          if [ "${GITHUB_REPOSITORY}" = "lopes/.github" ]; then
+            BASELINE_DIR="repo"
+          fi
+          python3 "${BASELINE_DIR}/scripts/guardrail_check.py" unicode repo
+
+      - name: Check PR diff for guardrail and suppression tampering
+        if: ${{ github.event_name == 'pull_request' }}
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          GH_TOKEN: ${{ github.token }}
+          ALLOW_GUARDRAIL_CHANGE: ${{ contains(github.event.pull_request.labels.*.name, 'allow-guardrail-change') }}
+        run: |
+          set -euo pipefail
+          BASELINE_DIR="baseline"
+          if [ "${GITHUB_REPOSITORY}" = "lopes/.github" ]; then
+            BASELINE_DIR="repo"
+          fi
+          ALLOW="${ALLOW_GUARDRAIL_CHANGE}"
+          if [ -n "${PR_NUMBER}" ] && command -v gh >/dev/null 2>&1; then
+            if LIVE_ALLOW="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}" --jq 'any(.labels[]?; .name == "allow-guardrail-change")' 2>/dev/null)"; then
+              ALLOW="${LIVE_ALLOW}"
+            fi
+          fi
+          EXTRA_ARGS=()
+          if [ "${ALLOW}" = "true" ]; then
+            EXTRA_ARGS+=(--allow-guardrail-change)
+          fi
+          python3 "${BASELINE_DIR}/scripts/guardrail_check.py" tamper repo \
+            --base-sha "${BASE_SHA}" \
+            --head-sha "${HEAD_SHA}" \
+            --repo-name "${GITHUB_REPOSITORY}" \
+            "${EXTRA_ARGS[@]}"
+
+      - name: Run guardrail checker unit tests (baseline repo)
+        if: ${{ github.repository == 'lopes/.github' }}
+        run: |
+          set -euo pipefail
+          python3 -m unittest discover -s repo/tests -v
 
   opengrep:
     name: SAST (opengrep multi-language)
@@ -88,50 +116,80 @@ jobs:
     timeout-minutes: 15
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 1
           path: repo
           persist-credentials: false
 
-      - name: Install pinned opengrep static binary
+      - name: Install SHA256-verified opengrep and shellcheck
         env:
-          OPENGREP_VERSION: ${{ inputs.opengrep_version || '1.33.1' }}
+          OPENGREP_VERSION: "2.2.0"
+          OPENGREP_SHA256: "c5c4eaa125fb86348107e90faedee4fb8dfcd69b02eede3d035a7dd798e73a74"
+          SHELLCHECK_VERSION: "0.12.0"
+          SHELLCHECK_SHA256: "28827970d4166f58329182a0593f506ea54b40e34f18414ff43392baff9dc754"
         run: |
           set -euo pipefail
-          [[ "${OPENGREP_VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || {
-            echo "::error::Invalid opengrep_version '${OPENGREP_VERSION}' (expected X.Y.Z)" >&2
-            exit 1
-          }
-          curl -fsSL "https://github.com/opengrep/opengrep/releases/download/v${OPENGREP_VERSION}/opengrep_manylinux_x86" -o /usr/local/bin/opengrep
+          curl -fsSL "https://github.com/opengrep/opengrep/releases/download/v${OPENGREP_VERSION}/opengrep_linux_x86" -o /usr/local/bin/opengrep
+          printf '%s  /usr/local/bin/opengrep\n' "${OPENGREP_SHA256}" | sha256sum -c -
           chmod +x /usr/local/bin/opengrep
           opengrep --version
 
-      - name: Fetch open-source community rule packs
+          curl -fsSL "https://github.com/koalaman/shellcheck/releases/download/v${SHELLCHECK_VERSION}/shellcheck-v${SHELLCHECK_VERSION}.linux.x86_64.tar.xz" -o /tmp/shellcheck.tar.xz
+          printf '%s  /tmp/shellcheck.tar.xz\n' "${SHELLCHECK_SHA256}" | sha256sum -c -
+          tar -xJf /tmp/shellcheck.tar.xz --strip-components=1 -C /usr/local/bin "shellcheck-v${SHELLCHECK_VERSION}/shellcheck"
+          rm -f /tmp/shellcheck.tar.xz
+          chmod +x /usr/local/bin/shellcheck
+          shellcheck --version
+
+      - name: Fetch pinned open-source security rule packs
+        env:
+          SEMGREP_RULES_SHA: "bcee624f7732fd29d7fea9a3256a4aa9d3a9bbe3"
         run: |
           set -euo pipefail
-          git clone --depth 1 --filter=blob:none --sparse https://github.com/semgrep/semgrep-rules.git /tmp/opengrep-rules
+          mkdir -p /tmp/opengrep-rules
+          git -C /tmp/opengrep-rules init -q
+          git -C /tmp/opengrep-rules remote add origin https://github.com/semgrep/semgrep-rules.git
+          git -C /tmp/opengrep-rules config core.sparseCheckout true
           git -C /tmp/opengrep-rules sparse-checkout set \
-            python/lang/security \
-            bash/lang/security \
+            python \
+            go \
             rust/lang/security \
+            bash \
+            javascript \
+            typescript \
             terraform/lang/security \
+            dockerfile/security \
             yaml/github-actions/security \
-            generic/secrets
-          find /tmp/opengrep-rules -type f \( -name '*.test.yaml' -o -name '*.test.yml' -o ! -name '*.yaml' -a ! -name '*.yml' \) -delete
+            generic/secrets/security
+          git -C /tmp/opengrep-rules fetch --depth 1 --filter=blob:none origin "${SEMGREP_RULES_SHA}"
+          git -C /tmp/opengrep-rules checkout -q FETCH_HEAD
+          rm -rf /tmp/opengrep-rules/.git
+          find /tmp/opengrep-rules -type f \( \
+            -name '*.test.yaml' -o \
+            -name '*.test.yml' -o \
+            ! -path '*/security/*' -o \
+            \( ! -name '*.yaml' -a ! -name '*.yml' \) \
+          \) -delete
+          # Keep all ERROR rules plus WARNING vulnerability rules (subcategory: vuln);
+          # drop low-confidence WARNING audit rules (e.g. template.HTML / w.Write).
+          while IFS= read -r -d '' rule_file; do
+            if ! grep -Eq $'^[[:space:]]*(severity:[[:space:]]*[\'"]?ERROR[\'"]?|subcategory:[[:space:]]*(\\[[^]]*)?[\'"]?vuln[\'"]?|-[[:space:]]*[\'"]?vuln[\'"]?)([[:space:]\\],]|$)' "${rule_file}"; then
+              rm -f "${rule_file}"
+            fi
+          done < <(find /tmp/opengrep-rules -type f -print0)
+          find /tmp/opengrep-rules -type d -empty -delete
 
-      - name: Run opengrep SAST (including tests/)
+      - name: Run opengrep SAST (ERROR + WARNING vuln rules, interfile taint, including tests/)
         working-directory: repo
         run: |
           set -euo pipefail
           opengrep scan \
-            --config /tmp/opengrep-rules/python/lang/security \
-            --config /tmp/opengrep-rules/bash/lang/security \
-            --config /tmp/opengrep-rules/rust/lang/security \
-            --config /tmp/opengrep-rules/terraform/lang/security \
-            --config /tmp/opengrep-rules/yaml/github-actions/security \
-            --config /tmp/opengrep-rules/generic/secrets \
+            --config /tmp/opengrep-rules \
+            --taint-intrafile \
+            --enable-interfile \
             --severity ERROR \
+            --severity WARNING \
             --error \
             --exclude=".git" \
             --exclude="node_modules" \
@@ -139,7 +197,41 @@ jobs:
             --exclude="venv" \
             --exclude="target" \
             --exclude="__pycache__" \
+            --exclude="vendor" \
+            --exclude="*.min.js" \
             .
+
+      - name: Run shellcheck on repository shell scripts
+        working-directory: repo
+        run: |
+          set -euo pipefail
+          SHELL_FILES=()
+          while IFS= read -r -d '' f; do
+            case "${f}" in
+              node_modules/*|*/node_modules/*|.venv/*|*/.venv/*|venv/*|*/venv/*|vendor/*|*/vendor/*|target/*|*/target/*)
+                continue
+                ;;
+            esac
+            [ -f "${f}" ] && [ ! -L "${f}" ] || continue
+            case "${f}" in
+              *.sh|*.bash)
+                SHELL_FILES+=("${f}")
+                ;;
+              *)
+                first_line="$(head -n 1 -- "${f}" 2>/dev/null || true)"
+                if grep -Eq '^#!.*(/sh|/bash|[[:space:]](sh|bash))([[:space:]]|$)' <<< "${first_line}"; then
+                  SHELL_FILES+=("${f}")
+                fi
+                ;;
+            esac
+          done < <(git ls-files -z)
+
+          if [ "${#SHELL_FILES[@]}" -eq 0 ]; then
+            echo "No POSIX/Bash shell scripts found; skipping shellcheck."
+            exit 0
+          fi
+          echo "Running shellcheck on ${#SHELL_FILES[@]} script(s)..."
+          shellcheck --norc --severity=warning -- "${SHELL_FILES[@]}"
 
   zizmor:
     name: GitHub Actions Security (zizmor)
@@ -147,34 +239,53 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 1
           path: repo
           persist-credentials: false
 
       - name: Checkout shared security baseline
-        uses: actions/checkout@v7
+        if: ${{ github.repository != 'lopes/.github' }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: lopes/.github
           path: baseline
           persist-credentials: false
 
-      - name: Install pinned zizmor
+      - name: Install SHA256-verified zizmor, actionlint, and shellcheck
         env:
-          ZIZMOR_VERSION: ${{ inputs.zizmor_version || '1.32.0' }}
+          ZIZMOR_VERSION: "1.33.1"
+          ZIZMOR_SHA256: "3e6a301c7a820a2501915f5a9de8c0486da82bdec7965f068477538a98743d43"
+          ACTIONLINT_VERSION: "1.7.12"
+          ACTIONLINT_SHA256: "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8"
+          SHELLCHECK_VERSION: "0.12.0"
+          SHELLCHECK_SHA256: "28827970d4166f58329182a0593f506ea54b40e34f18414ff43392baff9dc754"
         run: |
           set -euo pipefail
-          [[ "${ZIZMOR_VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || {
-            echo "::error::Invalid zizmor_version '${ZIZMOR_VERSION}' (expected X.Y.Z)" >&2
-            exit 1
-          }
           curl -fsSL "https://github.com/zizmorcore/zizmor/releases/download/v${ZIZMOR_VERSION}/zizmor-x86_64-unknown-linux-gnu.tar.gz" -o /tmp/zizmor.tar.gz
+          printf '%s  /tmp/zizmor.tar.gz\n' "${ZIZMOR_SHA256}" | sha256sum -c -
           tar -xzf /tmp/zizmor.tar.gz -C /usr/local/bin zizmor
+          rm -f /tmp/zizmor.tar.gz
           chmod +x /usr/local/bin/zizmor
           zizmor --version
 
-      - name: Audit GitHub Actions workflows
+          curl -fsSL "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz" -o /tmp/actionlint.tar.gz
+          printf '%s  /tmp/actionlint.tar.gz\n' "${ACTIONLINT_SHA256}" | sha256sum -c -
+          tar -xzf /tmp/actionlint.tar.gz -C /usr/local/bin actionlint
+          rm -f /tmp/actionlint.tar.gz
+          chmod +x /usr/local/bin/actionlint
+          actionlint -version
+
+          curl -fsSL "https://github.com/koalaman/shellcheck/releases/download/v${SHELLCHECK_VERSION}/shellcheck-v${SHELLCHECK_VERSION}.linux.x86_64.tar.xz" -o /tmp/shellcheck.tar.xz
+          printf '%s  /tmp/shellcheck.tar.xz\n' "${SHELLCHECK_SHA256}" | sha256sum -c -
+          tar -xJf /tmp/shellcheck.tar.xz --strip-components=1 -C /usr/local/bin "shellcheck-v${SHELLCHECK_VERSION}/shellcheck"
+          rm -f /tmp/shellcheck.tar.xz
+          chmod +x /usr/local/bin/shellcheck
+
+      - name: Audit GitHub Actions workflows with zizmor (online audits enabled)
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           if [ ! -d repo/.github/workflows ] && \
@@ -185,21 +296,39 @@ jobs:
             echo "No GitHub Actions workflows, composite actions, or dependabot config found; skipping zizmor."
             exit 0
           fi
-          CONFIG_PATH="baseline/.zizmor.yml"
-          for candidate in \
-            repo/.github/zizmor.yml \
-            repo/.github/zizmor.yaml \
-            repo/.zizmor.yml \
-            repo/.zizmor.yaml \
-            repo/zizmor.yml \
-            repo/zizmor.yaml; do
-            if [ -f "${candidate}" ]; then
-              CONFIG_PATH="${candidate}"
-              break
-            fi
-          done
-          echo "Using zizmor config: ${CONFIG_PATH}"
-          zizmor --no-online-audits --config "${CONFIG_PATH}" --min-severity medium repo
+          BASELINE_DIR="baseline"
+          if [ "${GITHUB_REPOSITORY}" = "lopes/.github" ]; then
+            BASELINE_DIR="repo"
+          fi
+          echo "Running canonical zizmor config: ${BASELINE_DIR}/.zizmor.yml"
+          zizmor --config "${BASELINE_DIR}/.zizmor.yml" --min-severity medium repo
+          if [ "${GITHUB_REPOSITORY}" != "lopes/.github" ]; then
+            for candidate in \
+              repo/.github/zizmor.yml \
+              repo/.github/zizmor.yaml \
+              repo/.zizmor.yml \
+              repo/.zizmor.yaml \
+              repo/zizmor.yml \
+              repo/zizmor.yaml; do
+              if [ -f "${candidate}" ]; then
+                echo "Running additive repository zizmor config: ${candidate}"
+                zizmor --config "${candidate}" --min-severity medium repo
+                break
+              fi
+            done
+          fi
+
+      - name: Lint GitHub Actions workflows with actionlint (+ inline shellcheck)
+        working-directory: repo
+        run: |
+          set -euo pipefail
+          if [ ! -d .github/workflows ]; then
+            echo "No .github/workflows directory found; skipping actionlint."
+            exit 0
+          fi
+          # Allow GitHub Actions concurrency.queue until actionlint adds schema support.
+          actionlint -config-file /dev/null \
+            -ignore 'unexpected key "queue" for "concurrency" section'
 
   trivy:
     name: IaC & Supply Chain (trivy)
@@ -207,17 +336,44 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 1
+          path: repo
           persist-credentials: false
 
-      - name: Run Trivy filesystem vulnerability and misconfiguration scan
-        uses: aquasecurity/trivy-action@v0.36.0
-        with:
-          scan-type: fs
-          scan-ref: .
-          scanners: vuln,misconfig
-          severity: ${{ inputs.trivy_severity || 'CRITICAL,HIGH' }}
-          ignore-unfixed: true
-          exit-code: "1"
+      - name: Install SHA256-verified osv-scanner and trivy
+        env:
+          OSV_SCANNER_VERSION: "2.8.1"
+          OSV_SCANNER_SHA256: "57f5f728d1d2e5fe74c38e9e900d3ce707316b206360cfc3a798eb997d183b1f"
+          TRIVY_VERSION: "0.77.0"
+          TRIVY_SHA256: "c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6"
+        run: |
+          set -euo pipefail
+          curl -fsSL "https://github.com/google/osv-scanner/releases/download/v${OSV_SCANNER_VERSION}/osv-scanner_linux_amd64" -o /usr/local/bin/osv-scanner
+          printf '%s  /usr/local/bin/osv-scanner\n' "${OSV_SCANNER_SHA256}" | sha256sum -c -
+          chmod +x /usr/local/bin/osv-scanner
+          osv-scanner --version
+
+          curl -fsSL "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz" -o /tmp/trivy.tar.gz
+          printf '%s  /tmp/trivy.tar.gz\n' "${TRIVY_SHA256}" | sha256sum -c -
+          tar -xzf /tmp/trivy.tar.gz -C /usr/local/bin trivy
+          rm -f /tmp/trivy.tar.gz
+          chmod +x /usr/local/bin/trivy
+          trivy --version
+
+      - name: Scan dependencies and OpenSSF malicious packages (osv-scanner)
+        run: |
+          set -euo pipefail
+          osv-scanner scan source -r --allow-no-lockfiles repo
+
+      - name: Scan IaC misconfigurations (trivy, ignoring repo suppressions)
+        run: |
+          set -euo pipefail
+          trivy fs \
+            --scanners misconfig \
+            --ignorefile "" \
+            --config "" \
+            --severity CRITICAL,HIGH \
+            --exit-code 1 \
+            repo
