@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import os
 import subprocess
 import sys
@@ -286,6 +288,16 @@ class GitIntegrationTests(unittest.TestCase):
             "GIT_COMMITTER_EMAIL": "test@example.com",
         }
 
+    def _run_cli(self, argv: list[str]) -> tuple[int, str, str]:
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with (
+            contextlib.redirect_stdout(stdout),
+            contextlib.redirect_stderr(stderr),
+        ):
+            rc = guardrail_check.main(argv)
+        return rc, stdout.getvalue(), stderr.getvalue()
+
     def test_repo_unicode_tamper_rename_gitattributes_and_non_ascii(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
@@ -321,7 +333,10 @@ class GitIntegrationTests(unittest.TestCase):
                 env=env,
             ).stdout.strip()
 
-            self.assertEqual(guardrail_check.main(["unicode", str(repo)]), 0)
+            rc, out, err = self._run_cli(["unicode", str(repo)])
+            self.assertEqual(rc, 0)
+            self.assertIn("0 findings", out)
+            self.assertEqual(err, "")
 
             # Attempt 3 bypasses at once:
             # 1) git mv security.yml to disable workflow
@@ -379,33 +394,36 @@ class GitIntegrationTests(unittest.TestCase):
             self.assertIn("café.py", paths)
             self.assertIn("nul_bypass.sh", paths)
 
-            self.assertEqual(
-                guardrail_check.main(
-                    [
-                        "tamper",
-                        str(repo),
-                        "--base-sha",
-                        base_sha,
-                        "--repo-name",
-                        "lopes/example",
-                    ]
-                ),
-                1,
+            rc, out, err = self._run_cli(
+                [
+                    "tamper",
+                    str(repo),
+                    "--base-sha",
+                    base_sha,
+                    "--repo-name",
+                    "lopes/example",
+                ]
             )
-            self.assertEqual(
-                guardrail_check.main(
-                    [
-                        "tamper",
-                        str(repo),
-                        "--base-sha",
-                        base_sha,
-                        "--repo-name",
-                        "lopes/example",
-                        "--allow-guardrail-change",
-                    ]
-                ),
-                0,
+            self.assertEqual(rc, 1)
+            self.assertEqual(out, "")
+            self.assertIn("::error::", err)
+            self.assertNotIn("::warning::", err)
+
+            rc, out, err = self._run_cli(
+                [
+                    "tamper",
+                    str(repo),
+                    "--base-sha",
+                    base_sha,
+                    "--repo-name",
+                    "lopes/example",
+                    "--allow-guardrail-change",
+                ]
             )
+            self.assertEqual(rc, 0)
+            self.assertEqual(out, "")
+            self.assertIn("::warning::", err)
+            self.assertNotIn("::error::", err)
 
 
 if __name__ == "__main__":
